@@ -150,7 +150,7 @@ class AudioService : Service() {
         )
         val notification = Notification.Builder(this, "audio")
             .setSmallIcon(R.drawable.ic_app)
-            .setContentTitle("SoundWire is running")
+            .setContentTitle("AirSound is running")
             .setContentText("Tap to open")
             .setContentIntent(open)
             .build()
@@ -220,8 +220,7 @@ class AudioService : Service() {
         }
         if (!reply.startsWith("OK ")) error(reply.removePrefix("ERR ").ifEmpty { "No answer" })
         val parts = reply.split(" ")
-        report("Connected: hearing $source sound here")
-        play(s, s.socket!!.getInputStream(), parts[1].toInt(), parts[2].toInt())
+        play(s, s.socket!!.getInputStream(), parts[1].toInt(), parts[2].toInt(), source)
     }
 
     private fun discover(kind: String): List<String> {
@@ -255,7 +254,7 @@ class AudioService : Service() {
         return found.toList()
     }
 
-    private fun play(s: Session, input: InputStream, rate: Int, channels: Int) {
+    private fun play(s: Session, input: InputStream, rate: Int, channels: Int, source: String) {
         val mask = if (channels == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
         val size = rate / 100 * channels * 2
         val min = AudioTrack.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT)
@@ -284,6 +283,9 @@ class AudioService : Service() {
         }
         try {
             track.play()
+            report("Connected: hearing $source sound here")
+            var lastSound = System.currentTimeMillis()
+            var silent = false
             while (s.alive) {
                 val chunk = ByteArray(size)
                 var read = 0
@@ -293,6 +295,15 @@ class AudioService : Service() {
                     read += n
                 }
                 while (!queue.offer(chunk)) queue.poll()
+                val now = System.currentTimeMillis()
+                if (peak(chunk, size) > 100) {
+                    lastSound = now
+                    if (silent) { silent = false; report("Connected: hearing $source sound here") }
+                } else if (!silent && now - lastSound > 5000) {
+                    silent = true
+                    report("Connected, but no sound is arriving. Play something on the $source " +
+                        "(if the app blocks capture or the audio is passthrough, it stays silent)")
+                }
             }
         } finally {
             s.alive = false
@@ -308,7 +319,7 @@ class AudioService : Service() {
         val server = try {
             ServerSocket().apply { reuseAddress = true; bind(InetSocketAddress(STREAM_PORT)) }
         } catch (e: BindException) {
-            error("Port $STREAM_PORT is busy. Close other SoundWire apps and retry")
+            error("Port $STREAM_PORT is busy. Close other AirSound apps and retry")
         }
         s.server = server
         if (!s.alive) server.close()
@@ -411,6 +422,17 @@ class AudioService : Service() {
         }
     }
 
+    private fun peak(buf: ByteArray, n: Int): Int {
+        var max = 0
+        var i = 0
+        while (i + 1 < n) {
+            val v = Math.abs((buf[i].toInt() and 0xFF) or (buf[i + 1].toInt() shl 8))
+            if (v > max) max = v
+            i += 2
+        }
+        return max
+    }
+
     private fun startCapture(s: Session, mode: String) {
         synchronized(s) {
             if (s.capturing || !s.alive) return
@@ -427,12 +449,27 @@ class AudioService : Service() {
             record.startRecording()
             val size = RATE / 100 * channels * 2
             val buf = ByteArray(size)
+            var lastSound = System.currentTimeMillis()
+            var lastReport = 0L
             while (s.alive && s.clients.isNotEmpty()) {
                 val n = record.read(buf, 0, size)
                 if (n < 0) error("Audio capture failed ($n)")
                 if (n == 0) continue
                 val chunk = buf.copyOf(n)
                 s.clients.forEach { it.offer(chunk) }
+                val now = System.currentTimeMillis()
+                if (peak(buf, n) > 100) lastSound = now
+                if (now - lastReport > 1500) {
+                    lastReport = now
+                    val count = s.clients.size
+                    report(
+                        if (now - lastSound > 4000)
+                            "Connected ($count listening) but NO SOUND is captured. Play something here. " +
+                                "If still silent: that app blocks capture, or set the audio output to PCM / Stereo " +
+                                "(not Dolby / passthrough)"
+                        else "Connected: $count listening, sound OK"
+                    )
+                }
             }
         } catch (e: Exception) {
             s.failure = "Capture failed: ${e.message}"

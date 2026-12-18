@@ -1,4 +1,4 @@
-"""SoundWire PC.
+"""AirSound PC.
 
 Host mode:   PC sound -> Mobile / TV (this PC shows a code, the other device enters it)
 Listen mode: Mobile / TV sound -> this PC (the other device shows a code, enter it here)
@@ -360,7 +360,7 @@ def main():
 
     BG, FG, DIM, GREEN, BLUE, FIELD = "#101418", "#c9d1d9", "#8b949e", "#4ade80", "#60a5fa", "#1f2933"
     root = tk.Tk()
-    root.title("SoundWire PC")
+    root.title("AirSound PC")
     root.configure(bg=BG)
     root.resizable(False, False)
     latest = collections.deque(maxlen=1)  # tkinter is updated only from its own thread
@@ -423,7 +423,7 @@ def main():
         try:
             host.start()
         except OSError as e:
-            messagebox.showerror("SoundWire PC", f"Could not start (already running?)\n{e}")
+            messagebox.showerror("AirSound PC", f"Could not start (already running?)\n{e}")
             return
         state["host"] = host
         code_text.set(f"{host.code[:3]} {host.code[3:]}")
@@ -444,7 +444,7 @@ def main():
         listener.start(code, source.get(), entry_ip.get().strip())
         listen_btn.config(text="STOP")
 
-    label(root, "SoundWire", 22, GREEN)
+    label(root, "AirSound", 22, GREEN)
     radio(root, "PC sound  →  hear on Mobile / TV", mode, "host", lambda: switch())
     radio(root, "Mobile / TV sound  →  hear on this PC", mode, "listen", lambda: switch())
     body = tk.Frame(root, bg=BG)

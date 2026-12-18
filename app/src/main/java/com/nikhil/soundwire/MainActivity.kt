@@ -21,6 +21,7 @@ class MainActivity : Activity() {
     private val isTv by lazy {
         getSystemService(UiModeManager::class.java).currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
     }
+    private val k by lazy { if (isTv) 1.5f else 1f }
     private lateinit var modeGroup: RadioGroup
     private lateinit var hearMode: RadioButton
     private lateinit var sendMode: RadioButton
@@ -47,13 +48,13 @@ class MainActivity : Activity() {
             setPadding(pad, pad * 2, pad, pad)
         }
         fun text(parent: LinearLayout, t: String, size: Float) = TextView(this).apply {
-            text = t; textSize = size; setPadding(0, pad / 2, 0, pad / 4)
+            text = t; textSize = size * k; setPadding(0, pad / 2, 0, pad / 4)
         }.also { parent.addView(it) }
         fun radio(group: RadioGroup, t: String) = RadioButton(this).apply {
-            text = t; textSize = 17f; id = View.generateViewId()
+            text = t; textSize = 17f * k; id = View.generateViewId()
         }.also { group.addView(it) }
 
-        text(root, if (isTv) "SoundWire TV" else "SoundWire", 30f).gravity = Gravity.CENTER
+        text(root, if (isTv) "AirSound TV" else "AirSound", 30f).gravity = Gravity.CENTER
 
         modeGroup = RadioGroup(this)
         hearMode = radio(modeGroup, "Hear on this phone (from PC / TV)")
@@ -70,7 +71,7 @@ class MainActivity : Activity() {
         code = EditText(this).apply {
             inputType = InputType.TYPE_CLASS_NUMBER
             filters = arrayOf(InputFilter.LengthFilter(6))
-            textSize = 30f; gravity = Gravity.CENTER; hint = "000000"
+            textSize = 30f * k; gravity = Gravity.CENTER; hint = "000000"
         }.also { listenPanel.addView(it) }
         text(listenPanel, "Its IP (optional)", 14f)
         ip = EditText(this).apply {
@@ -98,7 +99,7 @@ class MainActivity : Activity() {
         addrView = text(hostPanel, "", 14f).apply { gravity = Gravity.CENTER }
         root.addView(hostPanel)
 
-        button = Button(this).apply { textSize = 18f }.also { root.addView(it) }
+        button = Button(this).apply { textSize = 18f * k }.also { root.addView(it) }
         status = text(root, "", 16f).apply { gravity = Gravity.CENTER; setTextColor(Color.parseColor("#60A5FA")) }
 
         hearMode.isChecked = true
