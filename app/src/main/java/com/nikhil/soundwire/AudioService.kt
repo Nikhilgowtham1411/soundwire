@@ -11,38 +11,67 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import java.io.IOException
 import java.io.InputStream
 import java.net.*
+import java.security.SecureRandom
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
+/**
+ * LISTEN  : hear a PC / TV on this phone (type the code shown there)
+ * CAPTURE : share this device's sound (phone audio or TV audio); this device shows the code
+ * MIC     : share the phone mic; this device shows the code
+ * Protocol: UDP 50505 "SWFIND" -> "SWHERE <TYPE>", TCP 50506 "SW2 <code>\n" -> "OK <rate> <channels>\n" + raw PCM16
+ */
 class AudioService : Service() {
     companion object {
-        const val PLAY = "play"
+        const val LISTEN = "listen"
         const val CAPTURE = "capture"
         const val MIC = "mic"
         private const val DISCOVERY_PORT = 50505
         private const val STREAM_PORT = 50506
+        private const val RATE = 48000
 
         @Volatile var running = false
         @Volatile var status = ""
+        @Volatile var shownCode = ""
+        @Volatile var shownAddress = ""
         @Volatile var listener: (() -> Unit)? = null
+    }
+
+    private class Client(val socket: Socket) {
+        val queue = ArrayBlockingQueue<ByteArray>(20)
+        @Volatile var alive = true
+        fun offer(chunk: ByteArray) {
+            while (!queue.offer(chunk)) queue.poll() // drop old audio so delay does not grow
+        }
     }
 
     private class Session {
         @Volatile var alive = true
+        @Volatile var failure: String? = null
         @Volatile var socket: Socket? = null
+        @Volatile var server: ServerSocket? = null
+        @Volatile var discovery: DatagramSocket? = null
         @Volatile var projection: MediaProjection? = null
+        val clients = CopyOnWriteArrayList<Client>()
+        var capturing = false
         fun close() {
             alive = false
             runCatching { socket?.close() }
+            runCatching { server?.close() }
+            runCatching { discovery?.close() }
+            clients.forEach { it.alive = false; runCatching { it.socket.close() } }
         }
     }
 
-    private var session: Session? = null
+    @Volatile private var session: Session? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -51,13 +80,13 @@ class AudioService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        val mode = intent.getStringExtra("mode") ?: PLAY
-        val code = intent.getStringExtra("code") ?: ""
-        val ip = intent.getStringExtra("ip") ?: ""
+        val mode = intent.getStringExtra("mode") ?: LISTEN
         session?.close()
         val s = Session()
         session = s
         running = true
+        shownCode = ""
+        shownAddress = ""
         try {
             goForeground(mode)
             if (mode == CAPTURE) {
@@ -72,14 +101,43 @@ class AudioService : Service() {
                 }, null)
             }
         } catch (e: Exception) {
+            session = null
+            s.close()
             report("Failed: ${e.message}")
             stopSelf()
             return START_NOT_STICKY
         }
         acquireLocks()
-        report("Searching for PC...")
-        thread { run(s, mode, code, ip) }
+        if (mode == LISTEN) {
+            val code = intent.getStringExtra("code") ?: ""
+            val ip = intent.getStringExtra("ip") ?: ""
+            val source = intent.getStringExtra("source") ?: "PC"
+            launch(s) { listen(s, code, ip, source) }
+        } else {
+            val type = intent.getStringExtra("type") ?: "PHONE"
+            launch(s) { host(s, mode, type) }
+        }
         return START_NOT_STICKY
+    }
+
+    private fun launch(s: Session, body: () -> Unit) = thread {
+        var message = "Disconnected"
+        try {
+            body()
+        } catch (e: SocketTimeoutException) {
+            message = "Connection lost"
+        } catch (e: Exception) {
+            message = e.message ?: "Disconnected"
+        } finally {
+            s.close()
+            s.projection?.stop()
+            // user pressed STOP, or a newer session replaced this one: stay silent
+            if (session === s) {
+                session = null
+                report(s.failure ?: message)
+                stopSelf()
+            }
+        }
     }
 
     private fun goForeground(mode: String) {
@@ -114,90 +172,16 @@ class AudioService : Service() {
         if (wakeLock != null) return
         wakeLock = getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "soundwire:audio").apply { acquire() }
-        wifiLock = applicationContext.getSystemService(WifiManager::class.java)
-            .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "soundwire:wifi").apply { acquire() }
+        val wifi = applicationContext.getSystemService(WifiManager::class.java)
+        wifiLock = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "soundwire:wifi").apply { acquire() }
+        multicastLock = wifi.createMulticastLock("soundwire:multicast").apply {
+            setReferenceCounted(false); acquire()
+        }
     }
 
     private fun report(text: String) {
         status = text
         listener?.invoke()
-    }
-
-    private fun run(s: Session, mode: String, code: String, ip: String) {
-        var message = "Disconnected"
-        try {
-            val hosts = if (ip.isNotEmpty()) listOf(ip) else discover()
-            if (hosts.isEmpty()) error("PC not found. Same Wi-Fi? Or type the PC IP")
-            val channels = if (mode == MIC) 1 else 2
-            val hello = "SW1 $code ${if (mode == PLAY) "PLAY" else "SEND"} 48000 $channels\n"
-            var reply = ""
-            for (host in hosts) {
-                if (!s.alive) return
-                val socket = Socket()
-                s.socket = socket
-                try {
-                    socket.connect(InetSocketAddress(host, STREAM_PORT), 4000)
-                    socket.tcpNoDelay = true
-                    socket.soTimeout = 8000
-                    socket.getOutputStream().write(hello.toByteArray())
-                    reply = readLine(socket.getInputStream())
-                } catch (e: Exception) {
-                    reply = "ERR Cannot reach PC at $host. Check Windows firewall"
-                }
-                if (reply.startsWith("OK ")) break
-                socket.close()
-            }
-            if (!reply.startsWith("OK ")) error(reply.removePrefix("ERR ").ifEmpty { "PC did not answer" })
-            val parts = reply.split(" ")
-            val socket = s.socket!!
-            if (mode == PLAY) {
-                report("Connected: PC sound is playing here")
-                play(s, socket.getInputStream(), parts[1].toInt(), parts[2].toInt())
-            } else {
-                report("Connected: sending to PC")
-                send(s, socket, mode, channels)
-            }
-        } catch (e: Exception) {
-            message = e.message ?: "Disconnected"
-        } finally {
-            s.close()
-            s.projection?.stop()
-            // a newer session may have replaced this one
-            if (session === s) {
-                report(message)
-                stopSelf()
-            }
-        }
-    }
-
-    private fun discover(): List<String> {
-        val found = linkedSetOf<String>()
-        DatagramSocket().use { udp ->
-            udp.broadcast = true
-            udp.soTimeout = 500
-            val targets = mutableListOf(InetAddress.getByName("255.255.255.255"))
-            NetworkInterface.getNetworkInterfaces()?.toList()?.forEach { nic ->
-                nic.interfaceAddresses.forEach { a -> a.broadcast?.let { targets += it } }
-            }
-            val hello = "SWFIND".toByteArray()
-            repeat(3) {
-                targets.forEach { t ->
-                    runCatching { udp.send(DatagramPacket(hello, hello.size, t, DISCOVERY_PORT)) }
-                }
-                try {
-                    while (true) {
-                        val packet = DatagramPacket(ByteArray(64), 64)
-                        udp.receive(packet)
-                        if (String(packet.data, 0, packet.length) == "SWHERE") {
-                            packet.address.hostAddress?.let { found += it }
-                        }
-                    }
-                } catch (_: SocketTimeoutException) {
-                }
-                if (found.isNotEmpty()) return found.toList()
-            }
-        }
-        return found.toList()
     }
 
     private fun readLine(input: InputStream): String {
@@ -208,6 +192,67 @@ class AudioService : Service() {
             line.append(c.toChar())
         }
         return line.toString().trim()
+    }
+
+    // ---------------------------------------------------------------- LISTEN (hear PC / TV here)
+
+    private fun listen(s: Session, code: String, ip: String, source: String) {
+        report("Searching for $source...")
+        val hosts = if (ip.isNotEmpty()) listOf(ip) else discover(source)
+        if (!s.alive) return
+        if (hosts.isEmpty()) error("$source not found. Same Wi-Fi? Is it started? Or type its IP")
+        var reply = ""
+        for (host in hosts) {
+            if (!s.alive) return
+            val socket = Socket()
+            s.socket = socket
+            try {
+                socket.connect(InetSocketAddress(host, STREAM_PORT), 4000)
+                socket.tcpNoDelay = true
+                socket.soTimeout = 8000
+                socket.getOutputStream().write("SW2 $code\n".toByteArray())
+                reply = readLine(socket.getInputStream())
+            } catch (e: Exception) {
+                reply = "ERR Cannot reach $host. Is it started? Windows firewall?"
+            }
+            if (reply.startsWith("OK ")) break
+            socket.close()
+        }
+        if (!reply.startsWith("OK ")) error(reply.removePrefix("ERR ").ifEmpty { "No answer" })
+        val parts = reply.split(" ")
+        report("Connected: hearing $source sound here")
+        play(s, s.socket!!.getInputStream(), parts[1].toInt(), parts[2].toInt())
+    }
+
+    private fun discover(kind: String): List<String> {
+        val found = linkedSetOf<String>()
+        DatagramSocket().use { udp ->
+            udp.broadcast = true
+            udp.soTimeout = 400
+            val targets = mutableListOf(InetAddress.getByName("255.255.255.255"))
+            NetworkInterface.getNetworkInterfaces()?.toList()?.forEach { nic ->
+                nic.interfaceAddresses.forEach { a -> a.broadcast?.let { targets += it } }
+            }
+            val hello = "SWFIND".toByteArray()
+            repeat(4) {
+                targets.forEach { t ->
+                    runCatching { udp.send(DatagramPacket(hello, hello.size, t, DISCOVERY_PORT)) }
+                }
+                try {
+                    while (true) {
+                        val packet = DatagramPacket(ByteArray(64), 64)
+                        udp.receive(packet)
+                        val parts = String(packet.data, 0, packet.length).trim().split(" ")
+                        if (parts.size == 2 && parts[0] == "SWHERE" && parts[1] == kind) {
+                            packet.address.hostAddress?.let { found += it }
+                        }
+                    }
+                } catch (_: SocketTimeoutException) {
+                }
+                if (found.isNotEmpty()) return found.toList()
+            }
+        }
+        return found.toList()
     }
 
     private fun play(s: Session, input: InputStream, rate: Int, channels: Int) {
@@ -230,7 +275,6 @@ class AudioService : Service() {
             )
             .setBufferSizeInBytes(maxOf(min, size * 4))
             .build()
-        // small queue: old audio is dropped so delay does not keep growing
         val queue = ArrayBlockingQueue<ByteArray>(20)
         val player = thread {
             while (s.alive) {
@@ -257,58 +301,197 @@ class AudioService : Service() {
         }
     }
 
+    // ---------------------------------------------------------------- HOST (share phone / TV sound)
+
+    private fun host(s: Session, mode: String, type: String) {
+        val code = "%06d".format(SecureRandom().nextInt(1_000_000))
+        val server = try {
+            ServerSocket().apply { reuseAddress = true; bind(InetSocketAddress(STREAM_PORT)) }
+        } catch (e: BindException) {
+            error("Port $STREAM_PORT is busy. Close other SoundWire apps and retry")
+        }
+        s.server = server
+        if (!s.alive) server.close()
+        shownCode = code
+        shownAddress = localIps()
+        report("Waiting for connection...")
+        thread { discoveryLoop(s, type) }
+        val fails = HashMap<String, MutableList<Long>>()
+        while (s.alive) {
+            val c = try {
+                server.accept()
+            } catch (e: IOException) {
+                break
+            }
+            thread { handleClient(s, c, code, mode, fails) }
+        }
+    }
+
+    private fun localIps(): String =
+        NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            .filter { it.isUp && !it.isLoopback }
+            .flatMap { it.inetAddresses.toList() }
+            .filterIsInstance<Inet4Address>()
+            .joinToString(", ") { it.hostAddress ?: "" }
+
+    private fun discoveryLoop(s: Session, type: String) {
+        try {
+            val udp = DatagramSocket(null).apply {
+                reuseAddress = true
+                broadcast = true
+                bind(InetSocketAddress(DISCOVERY_PORT))
+            }
+            s.discovery = udp
+            if (!s.alive) udp.close()
+            val reply = "SWHERE $type".toByteArray()
+            val buf = ByteArray(64)
+            while (s.alive) {
+                val p = DatagramPacket(buf, buf.size)
+                udp.receive(p)
+                if (String(p.data, 0, p.length).trim() == "SWFIND") {
+                    udp.send(DatagramPacket(reply, reply.size, p.address, p.port))
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun handleClient(
+        s: Session, c: Socket, code: String, mode: String, fails: HashMap<String, MutableList<Long>>
+    ) {
+        val client = Client(c)
+        var added = false
+        try {
+            c.soTimeout = 10000
+            c.tcpNoDelay = true
+            val out = c.getOutputStream()
+            val parts = readLine(c.getInputStream()).split(" ")
+            if (parts.size != 2 || parts[0] != "SW2") return
+            val ip = c.inetAddress.hostAddress ?: ""
+            val now = System.currentTimeMillis()
+            val blocked = synchronized(fails) {
+                val list = fails.getOrPut(ip) { mutableListOf() }
+                list.removeAll { now - it > 60000 }
+                list.size >= 5
+            }
+            if (blocked) {
+                out.write("ERR Too many wrong codes, wait 1 minute\n".toByteArray())
+                return
+            }
+            if (parts[1] != code) {
+                synchronized(fails) { fails.getOrPut(ip) { mutableListOf() }.add(now) }
+                Thread.sleep(1000)
+                out.write("ERR Wrong code\n".toByteArray())
+                return
+            }
+            val channels = if (mode == MIC) 1 else 2
+            out.write("OK $RATE $channels\n".toByteArray())
+            c.soTimeout = 0
+            s.clients.add(client)
+            added = true
+            report("Connected: ${s.clients.size} listening")
+            startCapture(s, mode)
+            while (s.alive && client.alive) {
+                val chunk = client.queue.poll(200, TimeUnit.MILLISECONDS) ?: continue
+                out.write(chunk)
+            }
+        } catch (_: Exception) {
+        } finally {
+            client.alive = false
+            runCatching { c.close() }
+            if (added) {
+                s.clients.remove(client)
+                if (s.alive) {
+                    report(
+                        if (s.clients.isEmpty()) "Waiting for connection..."
+                        else "Connected: ${s.clients.size} listening"
+                    )
+                }
+            }
+        }
+    }
+
+    private fun startCapture(s: Session, mode: String) {
+        synchronized(s) {
+            if (s.capturing || !s.alive) return
+            s.capturing = true
+        }
+        thread { capture(s, mode) }
+    }
+
+    private fun capture(s: Session, mode: String) {
+        var record: AudioRecord? = null
+        try {
+            val channels = if (mode == MIC) 1 else 2
+            record = buildRecord(s, mode, channels)
+            record.startRecording()
+            val size = RATE / 100 * channels * 2
+            val buf = ByteArray(size)
+            while (s.alive && s.clients.isNotEmpty()) {
+                val n = record.read(buf, 0, size)
+                if (n < 0) error("Audio capture failed ($n)")
+                if (n == 0) continue
+                val chunk = buf.copyOf(n)
+                s.clients.forEach { it.offer(chunk) }
+            }
+        } catch (e: Exception) {
+            s.failure = "Capture failed: ${e.message}"
+            s.close()
+        } finally {
+            record?.release()
+            synchronized(s) { s.capturing = false }
+            // a listener may have joined just as capture ended
+            if (s.alive && s.clients.isNotEmpty()) startCapture(s, mode)
+        }
+    }
+
     @SuppressLint("MissingPermission")
-    private fun send(s: Session, socket: Socket, mode: String, channels: Int) {
-        val rate = 48000
+    private fun buildRecord(s: Session, mode: String, channels: Int): AudioRecord {
         val mask = if (channels == 1) AudioFormat.CHANNEL_IN_MONO else AudioFormat.CHANNEL_IN_STEREO
         val format = AudioFormat.Builder()
-            .setSampleRate(rate)
+            .setSampleRate(RATE)
             .setChannelMask(mask)
             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
             .build()
-        val size = rate / 100 * channels * 2
-        val buffer = maxOf(AudioRecord.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT), size * 4)
-        val record = if (mode == CAPTURE && Build.VERSION.SDK_INT >= 29) {
+        val size = RATE / 100 * channels * 2
+        val buffer = maxOf(AudioRecord.getMinBufferSize(RATE, mask, AudioFormat.ENCODING_PCM_16BIT), size * 4)
+        val builder = AudioRecord.Builder().setAudioFormat(format).setBufferSizeInBytes(buffer)
+        if (mode == CAPTURE) {
+            if (Build.VERSION.SDK_INT < 29) error("Capturing device sound needs Android 10 or newer")
             val config = AudioPlaybackCaptureConfiguration.Builder(s.projection!!)
                 .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
                 .addMatchingUsage(AudioAttributes.USAGE_GAME)
                 .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
                 .build()
-            AudioRecord.Builder()
-                .setAudioFormat(format)
-                .setBufferSizeInBytes(buffer)
-                .setAudioPlaybackCaptureConfig(config)
-                .build()
+            builder.setAudioPlaybackCaptureConfig(config)
         } else {
-            AudioRecord.Builder()
-                .setAudioSource(MediaRecorder.AudioSource.MIC)
-                .setAudioFormat(format)
-                .setBufferSizeInBytes(buffer)
-                .build()
+            builder.setAudioSource(MediaRecorder.AudioSource.MIC)
         }
-        try {
-            record.startRecording()
-            val output = socket.getOutputStream()
-            val chunk = ByteArray(size)
-            while (s.alive) {
-                val n = record.read(chunk, 0, size)
-                if (n < 0) error("Audio capture failed")
-                output.write(chunk, 0, n)
-            }
-        } finally {
+        val record = builder.build()
+        if (record.state != AudioRecord.STATE_INITIALIZED) {
             record.release()
+            error("Could not start audio capture (mic busy or not allowed)")
         }
+        return record
     }
 
     override fun onDestroy() {
-        session?.close()
+        val s = session
         session = null
+        if (s != null) {
+            s.close()
+            s.projection?.stop()
+            status = "Stopped"
+        }
         running = false
-        if (status.startsWith("Connected") || status.startsWith("Searching")) status = "Stopped"
+        shownCode = ""
+        shownAddress = ""
         wakeLock?.release()
         wifiLock?.release()
+        multicastLock?.release()
         wakeLock = null
         wifiLock = null
+        multicastLock = null
         listener?.invoke()
         super.onDestroy()
     }
