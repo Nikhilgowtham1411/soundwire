@@ -203,7 +203,7 @@ class Host:
             rate = int(dev["defaultSampleRate"])
             src_ch = int(dev["maxInputChannels"])
             out_ch = min(src_ch, 2)
-            chunks = collections.deque(maxlen=20)  # drop old audio if Wi-Fi lags
+            chunks = collections.deque(maxlen=60)  # drop old audio only if Wi-Fi lags a lot
 
             def capture(data, frames, info, status):
                 chunks.append(data)
@@ -305,16 +305,21 @@ class Listener:
             size = rate // 100 * channels * 2
             pa = pyaudio.PyAudio()
             stream = open_output(pa, rate, channels, rate // 100)
-            chunks = collections.deque(maxlen=20)
+            chunks = collections.deque(maxlen=100)
 
             def play():
-                while len(chunks) < 3 and not done.is_set():  # small pre-buffer
-                    time.sleep(0.005)
+                buffering = True  # wait for ~120ms of audio first, and again after any underrun
                 while not done.is_set():
+                    if buffering:
+                        if len(chunks) >= 12:
+                            buffering = False
+                        else:
+                            time.sleep(0.005)
+                        continue
                     if chunks:
                         stream.write(chunks.popleft())
                     else:
-                        time.sleep(0.003)
+                        buffering = True
 
             player = threading.Thread(target=play, daemon=True)
             player.start()
@@ -329,6 +334,9 @@ class Listener:
                 while len(buf) >= size:
                     chunks.append(bytes(buf[:size]))
                     del buf[:size]
+                    if len(chunks) > 60:  # delay is building up: trim to ~300ms
+                        while len(chunks) > 30:
+                            chunks.popleft()
         except socket.timeout:
             message = "Connection lost"
         except Exception as e:

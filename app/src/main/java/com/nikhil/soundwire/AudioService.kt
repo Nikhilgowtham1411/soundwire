@@ -35,6 +35,12 @@ class AudioService : Service() {
         private const val STREAM_PORT = 50506
         private const val RATE = 48000
 
+        /** Keeps ~300ms of audio; only if it grows past ~600ms, old audio is dropped so delay does not build up. */
+        fun pushDrop(queue: ArrayBlockingQueue<ByteArray>, chunk: ByteArray) {
+            if (queue.size > 60) while (queue.size > 30) queue.poll()
+            queue.offer(chunk)
+        }
+
         @Volatile var running = false
         @Volatile var status = ""
         @Volatile var shownCode = ""
@@ -43,11 +49,9 @@ class AudioService : Service() {
     }
 
     private class Client(val socket: Socket) {
-        val queue = ArrayBlockingQueue<ByteArray>(20)
+        val queue = ArrayBlockingQueue<ByteArray>(100)
         @Volatile var alive = true
-        fun offer(chunk: ByteArray) {
-            while (!queue.offer(chunk)) queue.poll() // drop old audio so delay does not grow
-        }
+        fun offer(chunk: ByteArray) = pushDrop(queue, chunk)
     }
 
     private class Session {
@@ -272,12 +276,17 @@ class AudioService : Service() {
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                     .build()
             )
-            .setBufferSizeInBytes(maxOf(min, size * 4))
+            .setBufferSizeInBytes(maxOf(min, rate * channels * 2 / 5))
             .build()
-        val queue = ArrayBlockingQueue<ByteArray>(20)
+        val queue = ArrayBlockingQueue<ByteArray>(100)
         val player = thread {
+            var buffering = true // wait for ~120ms of audio first, and again after any underrun
             while (s.alive) {
-                val chunk = queue.poll(100, TimeUnit.MILLISECONDS) ?: continue
+                if (buffering) {
+                    if (queue.size >= 12) buffering = false else { Thread.sleep(5); continue }
+                }
+                val chunk = queue.poll(50, TimeUnit.MILLISECONDS)
+                if (chunk == null) { buffering = true; continue }
                 track.write(chunk, 0, chunk.size)
             }
         }
@@ -294,7 +303,7 @@ class AudioService : Service() {
                     if (n < 0) return
                     read += n
                 }
-                while (!queue.offer(chunk)) queue.poll()
+                pushDrop(queue, chunk)
                 val now = System.currentTimeMillis()
                 if (peak(chunk, size) > 100) {
                     lastSound = now
